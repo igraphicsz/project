@@ -77,6 +77,11 @@ SUPPLY_STACKS = [
     (0.1104, 0.5230, math.pi / 2, 6),
 ]
 
+# Blocks lying under each supply stack that are never picked: they only raise
+# the stack. With 1, a stack with count 6 is 7 blocks on the table and the
+# gripper takes the top 6, so the fingers never come near the table.
+SUPPLY_BASE_BLOCKS = 1
+
 # How far below a block's top face the TCP (fingertip centre) goes to grasp it.
 # Half a block grips it at mid-height. The finger pads reach below the TCP, so
 # with a block underneath, keep this small enough that the pads stay above it.
@@ -112,7 +117,7 @@ TIME_LIMIT = 300.0
 
 # True: only plan and print; no Swift, no real robot.
 DRY_RUN = False
-RUN_ON_REAL = True
+RUN_ON_REAL = False  # True: run on the real robot (requires csc376_franky and a real Panda)
 
 # Panda joint limits (the datasheet values the miniPC checks against)
 JOINT_VEL_LIM = np.array([2.175] * 4 + [2.61] * 3)
@@ -422,14 +427,26 @@ def supply_picks():
     picks = []
     for sx, sy, syaw, count in SUPPLY_STACKS:
         for remaining in range(count, 0, -1):
-            picks.append((sx, sy, syaw, TABLE_Z + remaining * BLOCK_H))
+            picks.append((sx, sy, syaw, TABLE_Z + (SUPPLY_BASE_BLOCKS + remaining) * BLOCK_H))
     return picks
 
 
-def supply_top():
-    """Height of the tallest supply stack, before any block is taken."""
+def supply_base_poses():
+    """Centre poses of the base blocks under each stack (never picked)."""
 
-    return TABLE_Z + max((stack[3] for stack in SUPPLY_STACKS), default=0) * BLOCK_H
+    return [
+        SE3.Trans(sx, sy, TABLE_Z + (i + 0.5) * BLOCK_H) * SE3.Rz(wrap_yaw(syaw))
+        for sx, sy, syaw, _ in SUPPLY_STACKS
+        for i in range(SUPPLY_BASE_BLOCKS)
+    ]
+
+
+def supply_top():
+    """Height of the tallest supply stack, base blocks included, before any block is taken."""
+
+    return TABLE_Z + (
+        SUPPLY_BASE_BLOCKS + max((stack[3] for stack in SUPPLY_STACKS), default=0)
+    ) * BLOCK_H
 
 
 def safe_height(structure_top):
@@ -542,6 +559,8 @@ class BuildScene:
             for sx, sy, syaw, top_z in supply_picks():
                 pose = SE3.Trans(sx, sy, top_z - BLOCK_H / 2) * SE3.Rz(wrap_yaw(syaw))
                 self.blocks.append(self._box([BLOCK_L, BLOCK_W, BLOCK_H], pose, self.SUPPLY_COLOR))
+            for pose in supply_base_poses():
+                self._box([BLOCK_L, BLOCK_W, BLOCK_H], pose, self.SUPPLY_COLOR)
             visualizer.set_trajectory_callback(self._follow)
             self.ok = True
         except Exception as error:
