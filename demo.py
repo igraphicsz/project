@@ -46,8 +46,9 @@ from csc376_franky.motion_generator import RuckigMotionGenerator
 # ---------------------------------------------------------------------------
 
 # Which block of proj.supply_picks() to pick: 0 is the top block of the first
-# supply stack (the first one proj.py picks). The blocks below it in the same
-# stack are drawn too.
+# supply stack (the first one proj.py picks). proj.py picks layer by layer, so
+# index 1 is the top block of the second stack. The blocks picked after this
+# one are drawn too.
 PICK_INDEX = 0
 
 # Approach from this far above the block's top, and lift this far after grasping.

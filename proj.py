@@ -27,6 +27,7 @@ Every parameter marked "MEASURE" must be measured at the station and updated.
 
 from dataclasses import dataclass
 import math
+import time
 
 import numpy as np
 import roboticstoolbox as rtb
@@ -52,29 +53,32 @@ BLOCK_L, BLOCK_W, BLOCK_H = 0.075, 0.025, 0.015
 #           Needs BLOCK_L + 2 cm <= 8 cm, what the Franka Hand opens to.
 # With 7.5 cm blocks only "width" fits in the hand (7.5 + 2 > 8). The layer gap is
 # then L − 2W = 2.5 cm, so both layers cover the same 7.5 cm square.
-GRIP_ACROSS = "width"
+GRIP_ACROSS = "length"
 
 # The bridge's two end points, Panda base frame [x, y, z]. A pier is built
 # centred on each, and z is the height its top should reach (the table counts as
 # z = TABLE_Z). Each pier gets round((z - TABLE_Z) / BLOCK_H) layers of 2 blocks:
 # z = 0.03 with 1.5 cm blocks gives 2 layers, 4 blocks per pier.
-DEFAULT_END_A = np.array([0.4681, -0.1399, 0.03])
-DEFAULT_END_B = np.array([0.4656, -0.5945, 0.03])
+DEFAULT_END_A = np.array([0.575, 0.125, 0.03])
+DEFAULT_END_B = np.array([0.575, 0.325, 0.03])
 
 # False: build only the piers, no deck blocks on top.
-BUILD_DECK = False
+BUILD_DECK = True
 
 # Table height in the base frame. MEASURE.
 TABLE_Z = 0.0
 
 # Supply stacks: blocks lie flat, stacked straight up on the table, all with the
 # same yaw. (x, y, yaw of the long side, number of blocks in the stack).
-# Blocks are taken from the top of the first stack until it is empty, then from
-# the next stack. TO DECIDE: must be reachable and out of the way of the bridge.
+# Blocks are taken layer by layer: the top block of each stack in turn, then the
+# next layer down. TO DECIDE: must be reachable and out of the way of the bridge.
 SUPPLY_STACKS = [
-    (-0.1427, 0.5232, math.pi / 2, 6),
-    (-0.0208, 0.5232, math.pi / 2, 6),
-    (0.1104, 0.5230, math.pi / 2, 6),
+    (-0.02075, 0.5326, math.pi / 2, 6),
+    (0.00425, 0.5326, math.pi / 2, 6),
+    (0.02925, 0.5326, math.pi / 2, 6),
+    (0.05425, 0.5326, math.pi / 2, 6),
+    (0.07925, 0.5326, math.pi / 2, 6),
+    # (0.10425, 0.5326, math.pi / 2, 6),
 ]
 
 # Blocks lying under each supply stack that are never picked: they only raise
@@ -110,14 +114,14 @@ GRASP_TOLERANCE = 0.005
 
 # Speeds: vertical segments use the course's Cartesian planner, transfers use
 # joint-space Ruckig.
-CART_VEL, CART_ACC, CART_JERK = 0.05, 0.05, 0.05
-JOINT_VEL_FACTOR = 0.25  # the miniPC's limit is 0.3
-JOINT_ACC_FACTOR = 0.3
+CART_VEL, CART_ACC, CART_JERK = 0.12, 0.15, 0.3  # fractions of the Panda's Cartesian limits (1.7 m/s, 13 m/s², 6500 m/s³)
+JOINT_VEL_FACTOR = 0.29  # the miniPC's limit is 0.3
+JOINT_ACC_FACTOR = 0.8  # the miniPC allows up to 1.0
 TIME_LIMIT = 300.0
 
 # True: only plan and print; no Swift, no real robot.
 DRY_RUN = False
-RUN_ON_REAL = False  # True: run on the real robot (requires csc376_franky and a real Panda)
+RUN_ON_REAL = True  # True: run on the real robot (requires csc376_franky and a real Panda)
 
 # Panda joint limits (the datasheet values the miniPC checks against)
 JOINT_VEL_LIM = np.array([2.175] * 4 + [2.61] * 3)
@@ -274,20 +278,27 @@ def plan_layout(end_a: np.ndarray, end_b: np.ndarray):
                 c[2] = z
                 placements.append(Placement(f"pier{k + 1}-L{layer + 1}{tag}", c, yaw))
 
-    # The deck goes on last: one block centred over each gap, along the bridge.
+    # The deck goes on last: two blocks over each gap, along the bridge.
     top = pier_top
     if BUILD_DECK:
         bearing = (BLOCK_L - pier_gap) / 2
-        report.append(f"{n_intervals} deck block(s), each resting {bearing * 100:.1f} cm on both piers")
+        report.append(
+            f"{2 * n_intervals} deck blocks (2 side by side per gap, {gap * 100:.1f} cm apart), "
+            f"each resting {bearing * 100:.1f} cm on both piers"
+        )
         if bearing < 0.005:
             warnings.append(f"Deck blocks rest only {bearing * 100:.1f} cm on each pier: they will fall")
         elif bearing < MIN_DECK_BEARING - 1e-9:
             warnings.append(f"Deck blocks rest only {bearing * 100:.1f} cm on each pier (less than {MIN_DECK_BEARING * 100:.0f} cm)")
         deck_z = pier_top + BLOCK_H / 2
+        # Two deck blocks side by side over each gap, offset across the bridge
+        # like the two blocks of a pier layer, so they cover the pier's width.
         for i in range(n_intervals):
-            c = (pier_centers[i] + pier_centers[i + 1]) / 2
-            c[2] = deck_z
-            placements.append(Placement(f"deck{i + 1}", c, wrap_yaw(axis_yaw)))
+            mid = (pier_centers[i] + pier_centers[i + 1]) / 2
+            for s, tag in ((-1, "a"), (1, "b")):
+                c = mid + v * (s * offset)
+                c[2] = deck_z
+                placements.append(Placement(f"deck{i + 1}{tag}", c, wrap_yaw(axis_yaw)))
         top = pier_top + BLOCK_H
     else:
         report.append("BUILD_DECK = False: piers only, no deck blocks")
@@ -420,14 +431,16 @@ def supply_picks():
     """Where each supply block is, in the order they are picked.
 
     Returns a list of (x, y, yaw, top_z): top_z is the height of that block's
-    top face. Each stack is emptied from the top down before the next one, so
-    every pick is a little lower than the one before it on the same stack.
+    top face. Blocks are taken layer by layer: the top block of every stack
+    (in SUPPLY_STACKS order), then the next layer down of every stack, and so
+    on. A stack shorter than the others joins in once the layers reach its top.
     """
 
     picks = []
-    for sx, sy, syaw, count in SUPPLY_STACKS:
-        for remaining in range(count, 0, -1):
-            picks.append((sx, sy, syaw, TABLE_Z + (SUPPLY_BASE_BLOCKS + remaining) * BLOCK_H))
+    for layer in range(max((stack[3] for stack in SUPPLY_STACKS), default=0), 0, -1):
+        for sx, sy, syaw, count in SUPPLY_STACKS:
+            if count >= layer:
+                picks.append((sx, sy, syaw, TABLE_Z + (SUPPLY_BASE_BLOCKS + layer) * BLOCK_H))
     return picks
 
 
@@ -526,6 +539,14 @@ def check_steps(steps):
         vel = step / st.dt
         if (vel > 0.3 * JOINT_VEL_LIM).any():
             problems.append(f"{st.label}: joint velocity above the miniPC limit")
+        # The miniPC compares the velocity change at every inner point with the
+        # datasheet acceleration limits (its acceleration_scale is 1.0).
+        if len(q) >= 3:
+            acc = np.abs(np.diff(q, 2, axis=0)) / st.dt**2
+            ratio = (acc / JOINT_ACC_LIM).max()
+            if ratio > 1.0:
+                problems.append(f"{st.label}: joint acceleration {ratio:.2f}x the miniPC limit "
+                                "(lower CART_ACC / JOINT_ACC_FACTOR)")
     return problems
 
 
@@ -725,8 +746,16 @@ def main() -> None:
             return
         # The real robot must start from the pose the preview started from:
         # do not touch the robot during the preview.
-        run_steps(steps, real_robot=real_robot)
-        print("Build complete; the robot has withdrawn.")
+        start = time.monotonic()
+        try:
+            run_steps(steps, real_robot=real_robot)
+            print("Build complete; the robot has withdrawn.")
+        finally:
+            # Printed also when the build stops early (an error or Ctrl+C).
+            elapsed = time.monotonic() - start
+            print(f"Real run time (from yes to the end): {elapsed:.1f} s "
+                  f"({int(elapsed // 60)} min {elapsed % 60:.1f} s), planned about {total:.0f} s, "
+                  f"limit {TIME_LIMIT:.0f} s")
     finally:
         visualizer.stop()
         if real_robot is not None:
