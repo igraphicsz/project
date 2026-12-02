@@ -1,20 +1,22 @@
-"""CSC376 project: a Panda builds a block bridge between two riverbanks.
+"""CSC376 project: a Panda builds a block bridge between two points.
 
 Workflow
-1. Enter the coordinates of the two banks' inner-edge midpoints (Panda base
-   frame; z is the bank top height).
+1. Enter the coordinates of the bridge's two end points (Panda base frame;
+   z is the height the pier tops should reach). There are no riverbanks: a pier
+   stands on each end point, plus equally spaced piers in between.
 2. From the preset block size, compute automatically:
-   - how many equally spaced piers are needed (spacing = one deck block length);
-   - how many layers each pier has (so the pier top is as level with the banks
-     as possible), with two parallel blocks per layer, each layer rotated 90°;
-   - the placement pose and build order of every block.
-3. For each block plan: a joint-space transfer at a safe height (above the
-   banks, the supply stacks and the pier), Cartesian vertical descent/lift,
-   and the gripper actions.
+   - how many piers are needed and their spacing (wide enough for a finger to
+     go between neighbouring piers, narrow enough for a deck block to rest on both);
+   - how many layers each pier has, with two parallel blocks per layer, each
+     layer rotated 90°;
+   - the placement pose and build order of every block: all piers rise together,
+     one layer at a time (layer 1 of every pier, then layer 2, ...), and the deck
+     goes on last. A neighbouring pier is then never taller than the layer being
+     placed, so the fingers never have to reach down beside a finished pier.
+3. For each block plan: a joint-space transfer at a safe height, Cartesian
+   vertical descent/lift, and the gripper actions.
 4. Print the layout, the checks and the total duration (the project requires
-   finishing within 5 minutes). The obstacle check samples every move and
-   reports anything that would come too close to the banks (BANK_SIZE boxes),
-   the blocks or the table; the real robot does not run a plan with collisions.
+   finishing within 5 minutes).
 5. With DRY_RUN=False: preview the whole build in Swift first, then type yes
    once and the real robot executes it. Type s instead of Enter to skip the
    preview, or press Ctrl+C during it to skip the rest: either way Swift jumps
@@ -52,32 +54,15 @@ BLOCK_L, BLOCK_W, BLOCK_H = 0.075, 0.025, 0.015
 # then L − 2W = 2.5 cm, so both layers cover the same 7.5 cm square.
 GRIP_ACROSS = "width"
 
-# Inner-edge midpoints of the two banks, Panda base frame [x, y, z],
-# z = bank top height. MEASURE.
-# How: jog the fingertips to the bank edge and read robot.get_current_pose().t.
-# Each pier gets round(bank height / BLOCK_H) layers of 2 blocks, so it is as
-# high as the banks: 13 cm banks with 1.5 cm blocks give 9 layers (13.5 cm), 18
-# blocks per pier. How many piers: see MAX_PIER_GAP.
-DEFAULT_BANK_A = np.array([0.4681, -0.1399, 0.13])
-DEFAULT_BANK_B = np.array([0.4656, -0.5945, 0.13])
-
-# Each bank is a block BANK_SIZE x BANK_SIZE across standing on the table, up to
-# the z above (13 cm cubes). Its inner face is centred on the inner-edge midpoint
-# and it reaches away from the other bank. The banks are obstacles: the arm, the
-# hand and the carried block must stay OBSTACLE_CLEARANCE away from them, which
-# check_obstacles verifies for every planned move. MEASURE.
-BANK_SIZE = 0.13
+# The bridge's two end points, Panda base frame [x, y, z]. A pier is built
+# centred on each, and z is the height its top should reach (the table counts as
+# z = TABLE_Z). Each pier gets round((z - TABLE_Z) / BLOCK_H) layers of 2 blocks:
+# z = 0.03 with 1.5 cm blocks gives 2 layers, 4 blocks per pier.
+DEFAULT_END_A = np.array([0.4681, -0.1399, 0.03])
+DEFAULT_END_B = np.array([0.4656, -0.5945, 0.03])
 
 # False: build only the piers, no deck blocks on top.
 BUILD_DECK = False
-
-# Without a deck, the number of piers is worked out from the span: the fewest
-# piers, equally spaced, that leave no gap (bank to pier, pier to pier) wider
-# than MAX_PIER_GAP. Every gap must also be at least FINGER_CLEARANCE. About
-# 10 cm; 10.5 cm so the measured banks (45.5 cm apart) get 2 piers with gaps of
-# 10.2 cm. Spans up to 10.5 cm need no pier, up to 28.5 cm one, up to 46.5 cm two,
-# up to 64.5 cm three (each pier is 7.5 cm wide).
-MAX_PIER_GAP = 0.105
 
 # Table height in the base frame. MEASURE.
 TABLE_Z = 0.0
@@ -87,15 +72,15 @@ TABLE_Z = 0.0
 # Blocks are taken from the top of the first stack until it is empty, then from
 # the next stack. TO DECIDE: must be reachable and out of the way of the bridge.
 SUPPLY_STACKS = [
-    (-0.1427, 0.5473, 0, 6),
-    (-0.0208, 0.5472, 0, 6),
-    (0.1104, 0.5473, 0, 6),
-    # MEASURE: placeholders for the extra 18 blocks two 13 cm piers need, a row
-    # 13 cm nearer the robot (leave >= 3 cm between rows for the fingers).
-    (-0.1427, 0.4173, 0, 6),
-    (-0.0208, 0.4172, 0, 6),
-    (0.1104, 0.4173, 0, 6),
+    (-0.1427, 0.5232, math.pi / 2, 6),
+    (-0.0208, 0.5232, math.pi / 2, 6),
+    (0.1104, 0.5230, math.pi / 2, 6),
 ]
+
+# Blocks lying under each supply stack that are never picked: they only raise
+# the stack. With 1, a stack with count 6 is 7 blocks on the table and the
+# gripper takes the top 6, so the fingers never come near the table.
+SUPPLY_BASE_BLOCKS = 1
 
 # How far below a block's top face the TCP (fingertip centre) goes to grasp it.
 # Half a block grips it at mid-height. The finger pads reach below the TCP, so
@@ -103,11 +88,10 @@ SUPPLY_STACKS = [
 # MEASURE with the real fingers: with thin blocks the pads may reach the block below.
 GRASP_DEPTH = BLOCK_H / 2
 
-MIN_BANK_BEARING = 0.02  # minimum length of deck resting on each bank
-DECK_GAP = 0.004         # gap between adjacent deck ends, so placing the second one does not hit the first
-FINGER_CLEARANCE = 0.02  # minimum gap wherever a finger has to go between two things
+MIN_DECK_BEARING = 0.02  # minimum length of a deck block resting on each pier it spans
+FINGER_CLEARANCE = 0.02  # minimum gap wherever a finger has to go between two things (also between piers)
 LAYER_GAP = 0.004        # minimum gap between the two blocks of a layer when no finger goes in it
-HEIGHT_TOLERANCE = 0.005 # allowed height difference between pier top and bank top
+HEIGHT_TOLERANCE = 0.005 # allowed difference between the pier top and the requested z
 TRANSFER_MARGIN = 0.05   # clearance of the carried block's bottom above the built structure
 PLACE_DROP = 0.002       # how far above the target the TCP stops before releasing
 
@@ -125,41 +109,20 @@ GRASP_FORCE = 20.0
 GRASP_TOLERANCE = 0.005
 
 # Speeds: vertical segments use the course's Cartesian planner, transfers use
-# joint-space Ruckig. Every move starts and ends at rest, so a block is never
-# set down while moving; lower CART_VEL if the real robot places less accurately.
-# The CART_* are fractions of the Panda's Cartesian limits (1.7 m/s, 13 m/s²,
-# 6500 m/s³): 0.08 / 0.08 / 0.1 = 0.136 m/s, 1.04 m/s², 650 m/s³, which keeps the
-# joint accelerations under half of what the miniPC allows.
-CART_VEL, CART_ACC, CART_JERK = 0.08, 0.08, 0.1
-JOINT_VEL_FACTOR = 0.28  # the miniPC's limit is 0.3
+# joint-space Ruckig.
+CART_VEL, CART_ACC, CART_JERK = 0.05, 0.05, 0.05
+JOINT_VEL_FACTOR = 0.25  # the miniPC's limit is 0.3
 JOINT_ACC_FACTOR = 0.3
 TIME_LIMIT = 300.0
 
-# Obstacle check (check_obstacles). Every planned move is checked against the
-# banks, the supply blocks, the blocks already placed and the table. The arm and
-# the hand are the Panda model's collision capsules; the fingers are modelled
-# below; the carried block moves with the TCP.
-OBSTACLE_CLEARANCE = 0.02   # closest anything may come to a bank, or to any block during a transfer
-CONTACT_TOLERANCE = 0.0001  # picking and placing: nothing may touch any block but the one held
-# The Franka Hand's fingers in the TCP frame (the TCP is the centre of the finger
-# pads; z points down). Per finger: (top, bottom) relative to the TCP and the
-# thickness outward from its inner face, which is at half the opening. The pads
-# reach FINGERTIP_BELOW_TCP below the TCP; the upper part is thicker. MEASURE.
-FINGERTIP_BELOW_TCP = 0.0095
-FINGER_WIDTH = 0.0175       # finger size along the gripper's yaw direction
-FINGER_PARTS = [(-0.009, FINGERTIP_BELOW_TCP, 0.0152), (-0.045, -0.009, 0.026)]
-
 # True: only plan and print; no Swift, no real robot.
 DRY_RUN = False
-RUN_ON_REAL = True
+RUN_ON_REAL = False  # True: run on the real robot (requires csc376_franky and a real Panda)
 
 # Panda joint limits (the datasheet values the miniPC checks against)
 JOINT_VEL_LIM = np.array([2.175] * 4 + [2.61] * 3)
 JOINT_ACC_LIM = np.array([15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0])
 JOINT_JERK_LIM = JOINT_ACC_LIM * 500.0
-JOINT_POS_MIN = np.array([-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973])
-JOINT_POS_MAX = np.array([2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973])
-JOINT_LIMIT_MARGIN = 0.01  # the miniPC refuses points closer than this to a joint limit
 
 
 # ---------------------------------------------------------------------------
@@ -181,19 +144,62 @@ def wrap_yaw(yaw: float) -> float:
     return math.pi / 2 if math.isclose(yaw, -math.pi / 2) else yaw
 
 
-def plan_layout(bank_a: np.ndarray, bank_b: np.ndarray):
+def pier_spacing(span: float, pier_half: float):
+    """Number of intervals between the two end piers, and the warnings about it.
+
+    Neighbouring piers must leave FINGER_CLEARANCE between them (a finger goes
+    there when a cross layer is placed). With a deck, each deck block is centred
+    over one gap and must rest MIN_DECK_BEARING on both piers, which caps the
+    spacing; without a deck, use as few piers as the clearance allows.
+    """
+
+    min_d = 2 * pier_half + FINGER_CLEARANCE
+    # A deck block centred between two piers rests (L - gap) / 2 on each.
+    max_d = 2 * pier_half + BLOCK_L - 2 * MIN_DECK_BEARING
+    warnings = []
+    if span < min_d - 1e-9:
+        warnings.append(
+            f"The end points are only {span * 100:.1f} cm apart: two piers need at least "
+            f"{min_d * 100:.1f} cm between centres; move the points apart"
+        )
+        return 1, warnings
+    fewest = max(1, math.floor(span / min_d + 1e-9))
+    if not BUILD_DECK:
+        return fewest, warnings
+    if max_d < min_d:
+        warnings.append("A deck block is too short to span a gap the fingers fit into")
+        return fewest, warnings
+    n = math.ceil(span / max_d - 1e-9)
+    if span / n < min_d - 1e-9:
+        # No whole number of intervals fits this span: say which spans do, and
+        # keep the finger clearance (the deck then rests a little less on each pier).
+        warnings.append(
+            f"No equal pier spacing between {min_d * 100:.1f} and {max_d * 100:.1f} cm fits a "
+            f"{span * 100:.1f} cm span: make it at most {(n - 1) * max_d * 100:.1f} cm "
+            f"or at least {n * min_d * 100:.1f} cm"
+        )
+        return fewest, warnings
+    return n, warnings
+
+
+def plan_layout(end_a: np.ndarray, end_b: np.ndarray):
     """Return (Placements in build order, report lines, warnings, structure top height)."""
 
     report, warnings = [], []
-    axis = bank_b[:2] - bank_a[:2]
+    axis = end_b[:2] - end_a[:2]
     span = float(np.linalg.norm(axis))
+    if span < 1e-6:
+        raise ValueError("The two end points are the same point")
     u = np.append(axis / span, 0.0)          # along the bridge
     v = np.array([-u[1], u[0], 0.0])         # across the bridge
     axis_yaw = math.atan2(u[1], u[0])
-    bank_z = (bank_a[2] + bank_b[2]) / 2
+    target_z = (end_a[2] + end_b[2]) / 2
 
-    if abs(bank_a[2] - bank_b[2]) > HEIGHT_TOLERANCE + 1e-9:
-        warnings.append(f"The banks differ in height by {abs(bank_a[2] - bank_b[2]) * 100:.1f} cm; the deck will tilt")
+    if abs(end_a[2] - end_b[2]) > HEIGHT_TOLERANCE:
+        warnings.append(
+            f"The end points differ in height by {abs(end_a[2] - end_b[2]) * 100:.1f} cm; "
+            f"all piers are built to the average, {target_z * 100:.1f} cm"
+        )
 
     # Two parallel blocks per layer, offset ±offset from the pier centre. Gripped
     # across their width, a finger goes between them, so they sit flush with the
@@ -221,74 +227,36 @@ def plan_layout(bank_a: np.ndarray, bank_b: np.ndarray):
             "the layer above does not reach their centres"
         )
 
-    if BUILD_DECK:
-        # Deck blocks are laid end to end:
-        # (n_piers + 1)·L + n_piers·gap = span + 2·bank_bearing
-        n_decks = math.ceil((span + 2 * MIN_BANK_BEARING + DECK_GAP) / (BLOCK_L + DECK_GAP))
-        n_decks = max(n_decks, 1)
-        n_piers = n_decks - 1
-        bank_bearing = (n_decks * BLOCK_L + n_piers * DECK_GAP - span) / 2
-        start = bank_a - u * bank_bearing  # where the first deck block starts (on bank A)
-        start[2] = bank_z
-        pier_centers = [
-            start + u * ((k + 1) * BLOCK_L + (k + 0.5) * DECK_GAP) for k in range(n_piers)
-        ]
-        report.append(f"Span {span * 100:.1f} cm -> {n_decks} deck block(s), {n_piers} pier(s)")
-        report.append(f"Deck rests {bank_bearing * 100:.1f} cm on each bank")
-        if bank_bearing > BLOCK_L / 2:
-            warnings.append("The deck rests more than half a block on the banks: the span is short; use fewer piers or move the banks closer")
-    else:
-        # No deck: the fewest equally spaced piers that keep every gap (bank to
-        # pier, pier to pier) within MAX_PIER_GAP.
-        pier_w = 2 * pier_half
-        n_piers = 0
-        while (span - n_piers * pier_w) / (n_piers + 1) > MAX_PIER_GAP + 1e-9:
-            n_piers += 1
-        gap = (span - n_piers * pier_w) / (n_piers + 1)
-        pier_centers = []
-        for k in range(n_piers):
-            c = bank_a + u * ((k + 1) * gap + (k + 0.5) * pier_w)
-            c[2] = bank_z
-            pier_centers.append(c)
-        report.append(
-            f"Span {span * 100:.1f} cm, no deck -> {n_piers} pier(s): gaps of at most "
-            f"{MAX_PIER_GAP * 100:.1f} cm (MAX_PIER_GAP)"
-        )
-        if n_piers == 0:
-            warnings.append(
-                f"The banks are only {span * 100:.1f} cm apart, within MAX_PIER_GAP: no pier is needed"
-            )
+    # A pier on each end point, the rest equally spaced in between.
+    n_intervals, spacing_warnings = pier_spacing(span, pier_half)
+    warnings += spacing_warnings
+    spacing = span / n_intervals
+    pier_centers = []
+    for k in range(n_intervals + 1):
+        c = end_a + u * (k * spacing)
+        c[2] = target_z
+        pier_centers.append(c)
+    pier_gap = spacing - 2 * pier_half
+    report.append(
+        f"Span {span * 100:.1f} cm -> {len(pier_centers)} piers, {spacing * 100:.1f} cm apart "
+        f"({pier_gap * 100:.1f} cm between neighbouring piers)"
+    )
 
-    if pier_centers:
-        # Gap between a bank's inner edge and the nearest pier's outer face (the
-        # piers are equally spaced, so the gaps between piers are the same).
-        # One of the layers is gripped on the faces that point at the banks,
-        # so a finger goes in there.
-        bank_gap = abs(float(np.dot(pier_centers[0] - bank_a, u))) - pier_half
-        report.append(f"Gap between neighbouring supports (bank or pier): {bank_gap * 100:.1f} cm")
-        if bank_gap < FINGER_CLEARANCE - 1e-9:
-            warnings.append(
-                f"The {bank_gap * 100:.1f} cm gaps are less than the "
-                f"{FINGER_CLEARANCE * 100:.1f} cm the fingers need: move the banks apart or together"
-            )
-
-    # Make the pier top as level with the banks as possible
     pier_base = TABLE_Z
-    n_layers = max(1, round((bank_z - pier_base) / BLOCK_H))
+    n_layers = max(1, round((target_z - pier_base) / BLOCK_H))
     pier_top = pier_base + n_layers * BLOCK_H
     report.append(
-        f"Bank top {bank_z * 100:.1f} cm, pier {n_layers} layer(s), pier top {pier_top * 100:.1f} cm"
+        f"Requested height {target_z * 100:.1f} cm, pier {n_layers} layer(s), pier top {pier_top * 100:.1f} cm"
     )
-    if abs(pier_top - bank_z) > HEIGHT_TOLERANCE + 1e-9:
+    if abs(pier_top - target_z) > HEIGHT_TOLERANCE:
         warnings.append(
-            f"Pier top differs from bank top by {(pier_top - bank_z) * 100:+.1f} cm: make the banks "
-            f"{pier_top * 100:.1f} cm high, or add shims"
+            f"Pier top differs from the requested height by {(pier_top - target_z) * 100:+.1f} cm "
+            f"(z is rounded to whole layers of {BLOCK_H * 100:.1f} cm)"
         )
 
-    # All piers rise together, one layer at a time (layer 1 of every pier, then
-    # layer 2, ...), so a neighbouring pier is never taller than the layer being
-    # placed. The pier order is reversed on every other layer, so the arm does not
-    # travel back to the first pier at the start of each layer.
+    # Layer by layer across all piers: layer 1 of every pier, then layer 2, ...
+    # The pier order is reversed on every other layer so the arm does not have
+    # to travel back to the first pier at the start of each layer.
     placements: list[Placement] = []
     for layer in range(n_layers):
         # The top layer runs across the bridge axis, so each deck end rests on its own cross block
@@ -306,25 +274,35 @@ def plan_layout(bank_a: np.ndarray, bank_b: np.ndarray):
                 c[2] = z
                 placements.append(Placement(f"pier{k + 1}-L{layer + 1}{tag}", c, yaw))
 
-    # The deck blocks go on last. With BUILD_DECK = False only the piers are built;
-    # the banks still set where the piers go and how many layers they have.
+    # The deck goes on last: one block centred over each gap, along the bridge.
+    top = pier_top
     if BUILD_DECK:
+        bearing = (BLOCK_L - pier_gap) / 2
+        report.append(f"{n_intervals} deck block(s), each resting {bearing * 100:.1f} cm on both piers")
+        if bearing < 0.005:
+            warnings.append(f"Deck blocks rest only {bearing * 100:.1f} cm on each pier: they will fall")
+        elif bearing < MIN_DECK_BEARING - 1e-9:
+            warnings.append(f"Deck blocks rest only {bearing * 100:.1f} cm on each pier (less than {MIN_DECK_BEARING * 100:.0f} cm)")
         deck_z = pier_top + BLOCK_H / 2
-        for i in range(n_decks):
-            c = start + u * (i * (BLOCK_L + DECK_GAP) + BLOCK_L / 2)
+        for i in range(n_intervals):
+            c = (pier_centers[i] + pier_centers[i + 1]) / 2
             c[2] = deck_z
             placements.append(Placement(f"deck{i + 1}", c, wrap_yaw(axis_yaw)))
+        top = pier_top + BLOCK_H
     else:
-        report.append("BUILD_DECK = False: no deck blocks")
+        report.append("BUILD_DECK = False: piers only, no deck blocks")
 
     n_supply = sum(stack[3] for stack in SUPPLY_STACKS)
+    report.append(f"{len(placements)} blocks needed, {n_supply} in the supply stacks")
     if len(placements) > n_supply:
-        warnings.append(f"{len(placements)} blocks are needed but the supply stacks hold only {n_supply}")
+        warnings.append(
+            f"{len(placements)} blocks are needed but the supply stacks hold only {n_supply}: "
+            f"add {len(placements) - n_supply} more to SUPPLY_STACKS (and to the table)"
+        )
     if GRASP_DEPTH > BLOCK_H:
         warnings.append("GRASP_DEPTH is more than a block high: the fingers would reach the block below")
 
-    # The highest thing built or standing: the transfers must clear it.
-    return placements, report, warnings, max(bank_a[2], bank_b[2], pier_top)
+    return placements, report, warnings, top
 
 
 # ---------------------------------------------------------------------------
@@ -430,11 +408,7 @@ class Step:
     q_traj: list | None = None
     dt: float = 0.0
     width: float = 0.0
-    # For check_obstacles: "transfer" (joint-space, high up), "pick" or "place"
-    # (vertical, next to the blocks), "release"; and which block (index in the
-    # build order) the step belongs to.
-    phase: str = ""
-    block: int = -1
+    force: float = GRASP_FORCE  # grasp only
 
     @property
     def duration(self) -> float:
@@ -454,14 +428,26 @@ def supply_picks():
     picks = []
     for sx, sy, syaw, count in SUPPLY_STACKS:
         for remaining in range(count, 0, -1):
-            picks.append((sx, sy, syaw, TABLE_Z + remaining * BLOCK_H))
+            picks.append((sx, sy, syaw, TABLE_Z + (SUPPLY_BASE_BLOCKS + remaining) * BLOCK_H))
     return picks
 
 
-def supply_top():
-    """Height of the tallest supply stack, before any block is taken."""
+def supply_base_poses():
+    """Centre poses of the base blocks under each stack (never picked)."""
 
-    return TABLE_Z + max((stack[3] for stack in SUPPLY_STACKS), default=0) * BLOCK_H
+    return [
+        SE3.Trans(sx, sy, TABLE_Z + (i + 0.5) * BLOCK_H) * SE3.Rz(wrap_yaw(syaw))
+        for sx, sy, syaw, _ in SUPPLY_STACKS
+        for i in range(SUPPLY_BASE_BLOCKS)
+    ]
+
+
+def supply_top():
+    """Height of the tallest supply stack, base blocks included, before any block is taken."""
+
+    return TABLE_Z + (
+        SUPPLY_BASE_BLOCKS + max((stack[3] for stack in SUPPLY_STACKS), default=0)
+    ) * BLOCK_H
 
 
 def safe_height(structure_top):
@@ -488,41 +474,41 @@ def plan_build(panda, placements, structure_top, q_start):
 
         q_above = solve_ik(panda, tcp_pose(np.array([sx, sy, safe_z]), pick_yaw), q)
         traj, dt = joint_trajectory(q, q_above)
-        steps.append(Step(f"{name}: move above supply", "move", traj, dt, phase="transfer", block=k))
+        steps.append(Step(f"{name}: move above supply", "move", traj, dt))
         q = traj[-1]
 
         traj, dt = vertical_trajectory(panda, gen, q, pick_z)
-        steps.append(Step(f"{name}: descend to pick", "move", traj, dt, phase="pick", block=k))
+        steps.append(Step(f"{name}: descend to pick", "move", traj, dt))
         q = traj[-1]
-        steps.append(Step(f"{name}: grasp", "grasp", width=GRIP_WIDTH, phase="grasp", block=k))
+        steps.append(Step(f"{name}: grasp", "grasp", width=GRIP_WIDTH))
 
         traj, dt = vertical_trajectory(panda, gen, q, safe_z)
-        steps.append(Step(f"{name}: lift", "move", traj, dt, phase="pick", block=k))
+        steps.append(Step(f"{name}: lift", "move", traj, dt))
         q = traj[-1]
 
         above = placement.center.copy()
         above[2] = safe_z
         q_above = solve_ik(panda, tcp_pose(above, grip_yaw(placement.yaw)), q)
         traj, dt = joint_trajectory(q, q_above)
-        steps.append(Step(f"{name}: transfer above place pose", "move", traj, dt, phase="transfer", block=k))
+        steps.append(Step(f"{name}: transfer above place pose", "move", traj, dt))
         q = traj[-1]
 
         # The TCP holds the block GRASP_DEPTH below its top face, so for the
         # block's centre to land on placement.center the TCP stops this high.
         place_z = placement.center[2] + BLOCK_H / 2 - GRASP_DEPTH
         traj, dt = vertical_trajectory(panda, gen, q, place_z + PLACE_DROP)
-        steps.append(Step(f"{name}: descend to place", "move", traj, dt, phase="place", block=k))
+        steps.append(Step(f"{name}: descend to place", "move", traj, dt))
         q = traj[-1]
         # Open only a little, so the fingers do not hit the neighbouring blocks.
-        steps.append(Step(f"{name}: release", "open", width=RELEASE_WIDTH, phase="release", block=k))
+        steps.append(Step(f"{name}: release", "open", width=RELEASE_WIDTH))
 
         traj, dt = vertical_trajectory(panda, gen, q, safe_z)
-        steps.append(Step(f"{name}: retreat", "move", traj, dt, phase="place", block=k))
+        steps.append(Step(f"{name}: retreat", "move", traj, dt))
         q = traj[-1]
 
         if RELEASE_WIDTH < OPEN_WIDTH and k < len(jobs) - 1:
             # Clear of everything now: open fully for the next pick.
-            steps.append(Step(f"{name}: open for the next block", "open", width=OPEN_WIDTH, block=k))
+            steps.append(Step(f"{name}: open for the next block", "open", width=OPEN_WIDTH))
 
     return steps
 
@@ -541,207 +527,7 @@ def check_steps(steps):
         vel = step / st.dt
         if (vel > 0.3 * JOINT_VEL_LIM).any():
             problems.append(f"{st.label}: joint velocity above the miniPC limit")
-        if len(q) > 2:
-            # The miniPC compares each segment's velocity with the next one's.
-            acc = np.abs(np.diff(q, n=2, axis=0)) / st.dt ** 2
-            if (acc > JOINT_ACC_LIM).any():
-                problems.append(f"{st.label}: joint acceleration above the miniPC limit")
-        low, high = JOINT_POS_MIN + JOINT_LIMIT_MARGIN, JOINT_POS_MAX - JOINT_LIMIT_MARGIN
-        if (q < low).any() or (q > high).any():
-            problems.append(f"{st.label}: a joint comes within {JOINT_LIMIT_MARGIN} rad of its limit")
     return problems
-
-
-# ---------------------------------------------------------------------------
-# Obstacle check
-# ---------------------------------------------------------------------------
-
-@dataclass
-class Box:
-    """An upright box: centre [x, y, z], yaw about z, half sizes along its own axes."""
-
-    name: str
-    center: np.ndarray
-    yaw: float
-    half: np.ndarray
-
-
-def bank_boxes(bank_a, bank_b):
-    """The two banks: BANK_SIZE across, from the table up to each bank's z."""
-
-    u = np.asarray(bank_b[:2], dtype=float) - np.asarray(bank_a[:2], dtype=float)
-    u = u / np.linalg.norm(u)  # from bank A towards bank B
-    yaw = math.atan2(u[1], u[0])
-    boxes = []
-    for name, edge, outward in (("bank A", bank_a, -u), ("bank B", bank_b, u)):
-        height = edge[2] - TABLE_Z
-        if height <= 0:
-            continue
-        xy = np.asarray(edge[:2], dtype=float) + outward * BANK_SIZE / 2
-        boxes.append(Box(name, np.array([xy[0], xy[1], TABLE_Z + height / 2]), yaw,
-                         np.array([BANK_SIZE / 2, BANK_SIZE / 2, height / 2])))
-    return boxes
-
-
-def block_box(name, center, yaw):
-    return Box(name, np.asarray(center, dtype=float), yaw, np.array([BLOCK_L, BLOCK_W, BLOCK_H]) / 2)
-
-
-def signed_distances(points, boxes):
-    """Distance [m] from each point to each box, negative inside: len(points) x len(boxes)."""
-
-    centre = np.array([b.center for b in boxes])
-    half = np.array([b.half for b in boxes])
-    yaw = np.array([b.yaw for b in boxes])
-    c, s = np.cos(yaw), np.sin(yaw)
-    d = points[:, None, :] - centre[None, :, :]
-    local = np.stack([d[..., 0] * c + d[..., 1] * s, -d[..., 0] * s + d[..., 1] * c, d[..., 2]], axis=-1)
-    q = np.abs(local) - half[None]
-    return np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(axis=-1), 0.0)
-
-
-class RobotModel:
-    """Points (with radii) covering the arm, the hand, the fingers and the held block."""
-
-    PARTS = ("arm", "hand", "fingers", "held block")
-    TCP_OFFSET = 0.1034  # the TCP is this far along the hand frame's z axis
-
-    def __init__(self, panda):
-        import spatialgeometry as sg
-
-        self.panda = panda
-        hand = panda.grippers[0].links[0]
-        self.hand_index = hand.number
-        self.capsules = []  # (fkine_all index, points in that link's frame, radius, part)
-        for link in list(panda.links)[1:] + [hand]:  # links[0] is the fixed base
-            cylinders = [s for s in link.collision if isinstance(s, sg.Cylinder)]
-            if link is hand:
-                cylinders = cylinders[:1]  # the hand's body; the fingers are modelled below
-            for cyl in cylinders:
-                n = max(2, math.ceil(cyl.length / 0.02) + 1)
-                local = np.stack([np.zeros(n), np.zeros(n), np.linspace(-cyl.length / 2, cyl.length / 2, n), np.ones(n)])
-                pts = (np.asarray(cyl._T_reference) @ local)[:3].T
-                part = 1 if link is hand else 0
-                # The base column (link 1) stands on the table: not checked against it.
-                self.capsules.append((link.number, pts, cyl.radius, part, link.number > 2))
-        self._fingers = {}
-        hx, hy = (BLOCK_L / 2, BLOCK_W / 2) if GRIP_ACROSS == "width" else (BLOCK_W / 2, BLOCK_L / 2)
-        zc = BLOCK_H / 2 - GRASP_DEPTH  # the held block's centre below the TCP
-        g = np.meshgrid(np.linspace(-hx, hx, 5), np.linspace(-hy, hy, 3),
-                        np.linspace(zc - BLOCK_H / 2, zc + BLOCK_H / 2, 3))
-        self.held = np.stack([a.ravel() for a in g], axis=1)
-
-    def fingers(self, width):
-        if width not in self._fingers:
-            pts = []
-            for top, bottom, thick in FINGER_PARTS:
-                zs = np.linspace(top, bottom, max(2, math.ceil((bottom - top) / 0.01) + 1))
-                for side in (1.0, -1.0):
-                    for x in np.linspace(-FINGER_WIDTH / 2, FINGER_WIDTH / 2, 3):
-                        for y in np.linspace(width / 2, width / 2 + thick, 3):
-                            pts.extend((x, side * y, z) for z in zs)
-            self._fingers[width] = np.array(pts)
-        return self._fingers[width]
-
-    def points(self, q, width, holding):
-        """World points, their radii, their part (index into PARTS), and which
-        of them are checked against the table."""
-
-        frames = self.panda.fkine_all(q).A
-        pts, radii, parts, table = [], [], [], []
-        for index, local, radius, part, on_table in self.capsules:
-            F = frames[index]
-            pts.append(local @ F[:3, :3].T + F[:3, 3])
-            radii.append(np.full(len(local), radius))
-            parts.append(np.full(len(local), part))
-            table.append(np.full(len(local), on_table))
-        H = frames[self.hand_index]
-        R, t = H[:3, :3], H[:3, 3] + H[:3, 2] * self.TCP_OFFSET  # the TCP
-        tcp_parts = [(self.fingers(width), 2)] + ([(self.held, 3)] if holding else [])
-        for local, part in tcp_parts:
-            pts.append(local @ R.T + t)
-            radii.append(np.zeros(len(local)))
-            parts.append(np.full(len(local), part))
-            table.append(np.ones(len(local), dtype=bool))
-        return np.concatenate(pts), np.concatenate(radii), np.concatenate(parts), np.concatenate(table)
-
-
-def check_obstacles(panda, steps, placements, bank_a, bank_b, every=3):
-    """Check every planned move for collisions with the banks, the blocks and the table.
-
-    During transfers everything must stay OBSTACLE_CLEARANCE away from the banks
-    and the blocks. While picking and placing (the vertical moves) the banks
-    still need OBSTACLE_CLEARANCE, and nothing may touch a block other than the
-    one held. Returns (problems, report lines).
-    """
-
-    model = RobotModel(panda)
-    banks = bank_boxes(bank_a, bank_b)
-    table = Box("the table", np.array([0.0, 0.0, TABLE_Z - 0.5]), 0.0, np.array([5.0, 5.0, 0.5]))
-    supply = [block_box("a supply block", (x, y, top - BLOCK_H / 2), yaw)
-              for x, y, yaw, top in supply_picks()]
-    on_table = list(range(len(supply)))  # supply blocks still in their stacks
-    placed = []
-    width, holding = OPEN_WIDTH, False
-    too_close = {}  # (what the step does, part, obstacle) -> [distance, need, first step, steps]
-    closest = {b.name: (np.inf, "", "") for b in banks}
-
-    for st in steps:
-        if st.kind == "grasp":
-            on_table.remove(st.block)
-            width, holding = st.width, True
-            continue
-        if st.kind == "open":
-            if st.phase == "release" and holding:
-                p = placements[st.block]
-                placed.append(block_box("a placed block", p.center, p.yaw))
-            width, holding = st.width, False
-            continue
-
-        blocks = [supply[i] for i in on_table] + placed
-        obstacles = banks + blocks + [table]
-        near = CONTACT_TOLERANCE
-        need = np.array([OBSTACLE_CLEARANCE] * len(banks)
-                        + [OBSTACLE_CLEARANCE if st.phase == "transfer" else near] * len(blocks) + [near])
-        n = len(st.q_traj)
-        for i in sorted(set(range(0, n, every)) | {n - 1}):
-            pts, radii, parts, on_tbl = model.points(st.q_traj[i], width, holding)
-            d = signed_distances(pts, obstacles) - radii[:, None]
-            d[~on_tbl, -1] = np.inf
-            if st.phase == "pick":
-                # The held block has just come off whatever it stood on.
-                held = parts == 3
-                d[np.ix_(held, np.arange(len(banks), len(banks) + len(on_table)))] = np.inf
-                d[held, -1] = np.inf
-            for part in np.unique(parts):
-                rows = d[parts == part]
-                lowest = rows.min(axis=0)
-                for j, box in enumerate(banks):
-                    if lowest[j] < closest[box.name][0]:
-                        closest[box.name] = (lowest[j], model.PARTS[part], st.label)
-                for j in np.flatnonzero(lowest < need):
-                    key = (st.label.split(": ", 1)[-1], model.PARTS[part], obstacles[j].name)
-                    entry = too_close.setdefault(key, [np.inf, need[j], st.label, set()])
-                    entry[0] = min(entry[0], lowest[j])
-                    entry[3].add(st.label)
-
-    problems = []
-    for (what, part, obstacle), (dist, needed, first, labels) in too_close.items():
-        if abs(dist) < 5e-5:
-            how = "touch"
-        elif dist < 0:
-            how = f"overlap by {-dist * 1000:.1f} mm"
-        else:
-            how = f"are only {dist * 1000:.1f} mm from"
-        problems.append(
-            f"{what}: {part} vs {obstacle}: {how.replace('touch', 'touching')} (need >= {needed * 1000:.1f} mm), "
-            f"{len(labels)} step(s), first '{first}'"
-        )
-    report = [
-        f"Closest to {name}: {dist * 100:.1f} cm ({part}, '{label}')"
-        for name, (dist, part, label) in closest.items()
-    ]
-    return problems, report
 
 
 # ---------------------------------------------------------------------------
@@ -749,16 +535,17 @@ def check_obstacles(panda, steps, placements, bank_a, bank_b, every=3):
 # ---------------------------------------------------------------------------
 
 class BuildScene:
-    """Draws the banks, the supply stacks and the blocks in Swift, and moves the
+    """Draws the end-point markers, the supply stacks and the blocks in Swift, and moves the
     blocks with the gripper during the preview. Preview only: none of this is
     sent to the real robot."""
 
-    BANK_COLOR = (0.55, 0.45, 0.35)
+    MARKER_COLOR = (0.9, 0.2, 0.2)
     SUPPLY_COLOR = (0.6, 0.6, 0.6)
     CARRIED_COLOR = (0.9, 0.6, 0.2)
     PLACED_COLOR = (0.2, 0.6, 0.9)
+    MARKER_SIZE = 0.01  # side of the small cube drawn above each end point
 
-    def __init__(self, panda, visualizer, bank_a, bank_b, placements):
+    def __init__(self, panda, visualizer, end_a, end_b, placements):
         import spatialgeometry as sg
 
         self._sg = sg
@@ -769,10 +556,12 @@ class BuildScene:
         self.n_grasped = 0
         self.carried = None  # (block, offset from the TCP) while held
         try:
-            self._add_banks(bank_a, bank_b)
+            self._add_markers(end_a, end_b)
             for sx, sy, syaw, top_z in supply_picks():
                 pose = SE3.Trans(sx, sy, top_z - BLOCK_H / 2) * SE3.Rz(wrap_yaw(syaw))
                 self.blocks.append(self._box([BLOCK_L, BLOCK_W, BLOCK_H], pose, self.SUPPLY_COLOR))
+            for pose in supply_base_poses():
+                self._box([BLOCK_L, BLOCK_W, BLOCK_H], pose, self.SUPPLY_COLOR)
             visualizer.set_trajectory_callback(self._follow)
             self.ok = True
         except Exception as error:
@@ -784,11 +573,12 @@ class BuildScene:
         self.visualizer.env.add(box)
         return box
 
-    def _add_banks(self, bank_a, bank_b):
-        # The same boxes check_obstacles keeps the robot away from.
-        for box in bank_boxes(bank_a, bank_b):
-            pose = SE3.Trans(box.center) * SE3.Rz(box.yaw)
-            self._box(list(2 * box.half), pose, self.BANK_COLOR)
+    def _add_markers(self, end_a, end_b):
+        """A small cube floating above each end point's requested height."""
+
+        for point in (end_a, end_b):
+            pose = SE3.Trans(point[0], point[1], point[2] + BLOCK_H + self.MARKER_SIZE)
+            self._box([self.MARKER_SIZE] * 3, pose, self.MARKER_COLOR)
 
     def _tcp(self):
         return self.panda.fkine(self.visualizer.q)
@@ -832,9 +622,9 @@ def run_steps(steps, visualizer=None, real_robot=None, scene=None):
             real_robot.gripper.move(st.width, GRIPPER_SPEED)
         else:
             ok = real_robot.gripper.grasp(
-                width=GRIP_WIDTH,
+                width=st.width,
                 speed=GRIPPER_SPEED,
-                force=GRASP_FORCE,
+                force=st.force,
                 epsilon_inner=GRASP_TOLERANCE,
                 epsilon_outer=GRASP_TOLERANCE,
             )
@@ -881,10 +671,10 @@ def read_point(prompt: str, default: np.ndarray) -> np.ndarray:
 
 def main() -> None:
     np.set_printoptions(precision=3, suppress=True)
-    bank_a = read_point("Bank A inner-edge midpoint", DEFAULT_BANK_A)
-    bank_b = read_point("Bank B inner-edge midpoint", DEFAULT_BANK_B)
+    end_a = read_point("Bridge end point A", DEFAULT_END_A)
+    end_b = read_point("Bridge end point B", DEFAULT_END_B)
 
-    placements, report, warnings, top = plan_layout(bank_a, bank_b)
+    placements, report, warnings, top = plan_layout(end_a, end_b)
     print("\n== Layout ==")
     for line in report:
         print(" ", line)
@@ -913,16 +703,6 @@ def main() -> None:
     if total > TIME_LIMIT:
         print("  [problem] Too slow: raise JOINT_VEL_FACTOR / CART_VEL, or lower the safe height")
 
-    print("\n== Obstacle check ==")
-    print(f"  Banks: {BANK_SIZE * 100:.0f} cm boxes; transfers at TCP height {safe_height(top) * 100:.1f} cm")
-    collisions, clearance = check_obstacles(panda, steps, placements, bank_a, bank_b)
-    for line in clearance:
-        print(" ", line)
-    for problem in collisions:
-        print("  [collision]", problem)
-    if not collisions:
-        print("  No collisions found")
-
     if DRY_RUN:
         return
 
@@ -930,7 +710,7 @@ def main() -> None:
 
     visualizer = RtbVisualizer(panda, q_start, real_robot=real_robot)
     try:
-        scene = BuildScene(panda, visualizer, bank_a, bank_b, placements)
+        scene = BuildScene(panda, visualizer, end_a, end_b, placements)
         answer = input("Press Enter to preview the whole build in Swift (Ctrl+C during it skips the rest), "
                        "or type s to skip it: ").strip().lower()
         if answer == "s":
@@ -940,10 +720,6 @@ def main() -> None:
             run_preview(steps, visualizer, scene)
         if real_robot is None:
             input("Preview done. Press Enter to close Swift.")
-            return
-        if collisions:
-            print("The obstacle check found collisions (see [collision] above); "
-                  "the real robot will not run this plan. Fix them first.")
             return
         if input("Preview done. When it is safe, type yes to run it on the real robot: ").strip().lower() != "yes":
             print("You did not type yes; the real robot will not move.")

@@ -100,6 +100,10 @@ def stack_below(block_pose):
         if other[:3] != (sx, sy, syaw):
             break
         poses.append(SE3.Trans(0, 0, other[3] - top_z) * block_pose)
+    # The base blocks that only raise the stack (proj.SUPPLY_BASE_BLOCKS).
+    for i in range(proj.SUPPLY_BASE_BLOCKS):
+        base_top = proj.TABLE_Z + (i + 1) * BLOCK_H
+        poses.append(SE3.Trans(0, 0, base_top - top_z) * block_pose)
     return poses
 
 
