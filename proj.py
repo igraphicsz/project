@@ -35,6 +35,7 @@ from ruckig import InputParameter, OutputParameter, Result, Ruckig
 from spatialmath import SE3
 
 from csc376_franky.motion_generator import RuckigMotionGenerator
+from csc376_franky.protocol import HOME_JOINT_POSITIONS
 
 
 # ---------------------------------------------------------------------------
@@ -59,11 +60,35 @@ GRIP_ACROSS = "width"
 # centred on each, and z is the height its top should reach (the table counts as
 # z = TABLE_Z). Each pier gets round((z - TABLE_Z) / BLOCK_H) layers of 2 blocks:
 # z = 0.03 with 1.5 cm blocks gives 2 layers, 4 blocks per pier.
-DEFAULT_END_A = np.array([0.575, 0.125, 0.05])
-DEFAULT_END_B = np.array([0.575, 0.325, 0.05])
+DEFAULT_END_A = np.array([0.575, 0.125, 0.06])
+DEFAULT_END_B = np.array([0.575, 0.325, 0.06])
 
-# False: build only the piers, no deck blocks on top.
+# False: build only the piers, no deck on top.
 BUILD_DECK = True
+# What the deck is: "board" (the wooden board with a handle, laid on last) or
+# "blocks" (two blocks side by side over each gap between piers).
+DECK_TYPE = "board"
+# True: the piers are already built; place only the deck (the board, or the
+# deck blocks). The piers are drawn as built in the preview.
+DECK_ONLY = False
+
+# The wooden deck board. It lies flat on the table and is picked by its handle:
+# a thin upright plate at the board's centre, along the board's long side. The
+# fingers close across the handle's thickness. MEASURE all of these.
+BOARD_L, BOARD_W, BOARD_T = 0.325, 0.125, 0.003  # length (long side), width, thickness
+BOARD_PICK = (0.3190, 0.6593, math.pi / 2)  # board centre x, y and yaw of its long side (pi/2: along y)
+HANDLE_T = 0.001        # handle thickness, the size between the fingers
+HANDLE_TOP_Z = 0.005    # height of the handle's top above the board's bottom face
+# Height of the TCP (fingertip centre) above the table when the fingers close
+# on the handle. The finger pads reach below the TCP, so the TCP must stay well
+# above the board or the fingers hit it. MEASURE with debug.py: hand-guide the
+# open fingers down around the handle until they are just above the board, read
+# z, and put it here. Too high only makes the grasp fail (the build stops).
+BOARD_PICK_TCP_Z = 0.012
+BOARD_OPEN_WIDTH = 0.03     # opening before closing on the handle
+BOARD_RELEASE_WIDTH = 0.02  # opening to let go of the handle on the bridge
+BOARD_GRASP_FORCE = 20.0
+BOARD_GRASP_TOLERANCE_IN, BOARD_GRASP_TOLERANCE_OUT = 0.001, 0.004
 
 # Table height in the base frame. MEASURE.
 TABLE_Z = 0.0
@@ -73,9 +98,9 @@ TABLE_Z = 0.0
 # Blocks are taken layer by layer: the top block of each stack in turn, then the
 # next layer down. TO DECIDE: must be reachable and out of the way of the bridge.
 # A 3 x 2 grid: stacks 0.105 m apart along +x, the second row 0.124 m along +y.
-SUPPLY_X0, SUPPLY_Y0 = -0.03555, 0.5326   # the first stack
+SUPPLY_X0, SUPPLY_Y0 = -0.03500, 0.5326   # the first stack
 SUPPLY_STACKS = [
-    (SUPPLY_X0 + col * 0.105, SUPPLY_Y0 + row * 0.124, math.pi / 2, 6)
+    (SUPPLY_X0 + col * 0.100, SUPPLY_Y0 + row * 0.124, math.pi / 2, 6)
     for row in range(2)
     for col in range(3)
 ]
@@ -279,7 +304,24 @@ def plan_layout(end_a: np.ndarray, end_b: np.ndarray):
 
     # The deck goes on last: two blocks over each gap, along the bridge.
     top = pier_top
-    if BUILD_DECK:
+    board = None
+    if BUILD_DECK and DECK_TYPE == "board":
+        # Centred on the middle of the bridge, long side along it, resting on the pier tops.
+        mid = (end_a + end_b) / 2
+        board = Placement("board", np.array([mid[0], mid[1], pier_top + BOARD_T / 2]), wrap_yaw(axis_yaw))
+        outer = span + 2 * pier_half
+        report.append(
+            f"Deck: board {BOARD_L * 100:.1f} x {BOARD_W * 100:.1f} cm centred at "
+            f"({mid[0]:.4f}, {mid[1]:.4f}), over piers spanning {outer * 100:.1f} cm"
+        )
+        overhang = (BOARD_L - span) / 2
+        if overhang < pier_half / 2:
+            warnings.append(
+                f"The board reaches only {overhang * 100:.1f} cm past the end pier centres: "
+                f"it rests on less than half of the end piers"
+            )
+        top = pier_top + BOARD_T
+    elif BUILD_DECK:
         bearing = (BLOCK_L - pier_gap) / 2
         report.append(
             f"{2 * n_intervals} deck blocks (2 side by side per gap, {gap * 100:.1f} cm apart), "
@@ -312,7 +354,7 @@ def plan_layout(end_a: np.ndarray, end_b: np.ndarray):
     if GRASP_DEPTH > BLOCK_H:
         warnings.append("GRASP_DEPTH is more than a block high: the fingers would reach the block below")
 
-    return placements, report, warnings, top
+    return placements, report, warnings, top, board
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +460,8 @@ class Step:
     q_traj: list | None = None
     dt: float = 0.0
     width: float = 0.0
+    force: float | None = None                    # grasp only; None: GRASP_FORCE
+    tolerance: tuple[float, float] | None = None  # grasp only: (inner, outer); None: GRASP_TOLERANCE
 
     @property
     def duration(self) -> float:
@@ -471,7 +515,7 @@ def safe_height(structure_top):
     return tallest + (BLOCK_H - GRASP_DEPTH) + TRANSFER_MARGIN
 
 
-def plan_build(panda, placements, structure_top, q_start):
+def plan_build(panda, placements, structure_top, q_start, board=None):
     gen = RuckigMotionGenerator()
     safe_z = safe_height(structure_top)
     steps: list[Step] = [Step("open gripper", "open", width=OPEN_WIDTH)]
@@ -521,7 +565,60 @@ def plan_build(panda, placements, structure_top, q_start):
             # Clear of everything now: open fully for the next pick.
             steps.append(Step(f"{name}: open for the next block", "open", width=OPEN_WIDTH))
 
+    if board is not None:
+        q = board_steps(panda, gen, steps, q, board, structure_top)
+
+    # Finally back to the home pose (the one gohome.py and move_home go to),
+    # from the safe height the last retreat ended at.
+    traj, dt = joint_trajectory(q, np.array(HOME_JOINT_POSITIONS))
+    steps.append(Step("go home", "move", traj, dt))
     return steps
+
+
+def board_steps(panda, gen, steps, q, board, structure_top):
+    """Pick the board by its handle and lay it flat on the piers, centred on the bridge."""
+
+    bx, by, byaw = BOARD_PICK
+    below_tcp = BOARD_PICK_TCP_Z  # from the TCP down to the board's bottom
+    pick_z = TABLE_Z + below_tcp
+    if below_tcp > HANDLE_TOP_Z:
+        print(f"  [note] the TCP stops {(below_tcp - HANDLE_TOP_Z) * 1000:.0f} mm above the handle's top: "
+              "only the lower part of the finger pads grips it")
+    place_z = board.center[2] - BOARD_T / 2 + below_tcp
+    # The carried board's bottom clears the bridge and the supply stacks by TRANSFER_MARGIN.
+    safe_z = max(structure_top, supply_top()) + below_tcp + TRANSFER_MARGIN
+
+    steps.append(Step("board: open for the handle", "open", width=BOARD_OPEN_WIDTH))
+    q_above = solve_ik(panda, tcp_pose(np.array([bx, by, safe_z]), wrap_yaw(byaw)), q)
+    traj, dt = joint_trajectory(q, q_above)
+    steps.append(Step("board: move above the handle", "move", traj, dt))
+    q = traj[-1]
+
+    traj, dt = vertical_trajectory(panda, gen, q, pick_z)
+    steps.append(Step("board: descend to the handle", "move", traj, dt))
+    q = traj[-1]
+    steps.append(Step("board: grasp the handle", "grasp", width=HANDLE_T, force=BOARD_GRASP_FORCE,
+                      tolerance=(BOARD_GRASP_TOLERANCE_IN, BOARD_GRASP_TOLERANCE_OUT)))
+
+    traj, dt = vertical_trajectory(panda, gen, q, safe_z)
+    steps.append(Step("board: lift", "move", traj, dt))
+    q = traj[-1]
+
+    above = board.center.copy()
+    above[2] = safe_z
+    q_above = solve_ik(panda, tcp_pose(above, board.yaw), q)
+    traj, dt = joint_trajectory(q, q_above)
+    steps.append(Step("board: transfer above the bridge", "move", traj, dt))
+    q = traj[-1]
+
+    traj, dt = vertical_trajectory(panda, gen, q, place_z + PLACE_DROP)
+    steps.append(Step("board: lay it on the piers", "move", traj, dt))
+    q = traj[-1]
+    steps.append(Step("board: release", "open", width=BOARD_RELEASE_WIDTH))
+
+    traj, dt = vertical_trajectory(panda, gen, q, safe_z)
+    steps.append(Step("board: retreat", "move", traj, dt))
+    return traj[-1]
 
 
 def check_steps(steps):
@@ -564,7 +661,7 @@ class BuildScene:
     PLACED_COLOR = (0.2, 0.6, 0.9)
     MARKER_SIZE = 0.01  # side of the small cube drawn above each end point
 
-    def __init__(self, panda, visualizer, end_a, end_b, placements):
+    def __init__(self, panda, visualizer, end_a, end_b, placements, board=None, built=()):
         import spatialgeometry as sg
 
         self._sg = sg
@@ -574,8 +671,19 @@ class BuildScene:
         self.blocks = []     # one per supply pick, in pick order
         self.n_grasped = 0
         self.carried = None  # (block, offset from the TCP) while held
+        self.board = None
+        self.carried_handle = None  # the board's handle, carried with it
         try:
             self._add_markers(end_a, end_b)
+            for p in built:
+                pose = SE3.Trans(p.center) * SE3.Rz(p.yaw)
+                self._box([BLOCK_L, BLOCK_W, BLOCK_H], pose, self.PLACED_COLOR)
+            if board is not None:
+                bx, by, byaw = BOARD_PICK
+                pose = SE3.Trans(bx, by, TABLE_Z + BOARD_T / 2) * SE3.Rz(byaw)
+                self.board = self._box([BOARD_L, BOARD_W, BOARD_T], pose, self.SUPPLY_COLOR)
+                handle = SE3.Trans(bx, by, TABLE_Z + (BOARD_T + HANDLE_TOP_Z) / 2) * SE3.Rz(byaw)
+                self.handle = self._box([0.01, HANDLE_T, HANDLE_TOP_Z - BOARD_T], handle, self.SUPPLY_COLOR)
             for sx, sy, syaw, top_z in supply_picks():
                 pose = SE3.Trans(sx, sy, top_z - BLOCK_H / 2) * SE3.Rz(wrap_yaw(syaw))
                 self.blocks.append(self._box([BLOCK_L, BLOCK_W, BLOCK_H], pose, self.SUPPLY_COLOR))
@@ -606,13 +714,21 @@ class BuildScene:
         if self.carried is not None:
             block, offset = self.carried
             block.T = (self._tcp() * offset).A
+        if self.carried_handle is not None:
+            handle, offset = self.carried_handle
+            handle.T = (self._tcp() * offset).A
 
     def after_step(self, st):
         """Update the blocks after a gripper step of the preview."""
 
         if not self.ok:
             return
-        if st.kind == "grasp" and self.n_grasped < len(self.blocks):
+        if st.kind == "grasp" and st.label.startswith("board") and self.board is not None:
+            tcp_inv = self._tcp().inv()
+            self.board.color = self.CARRIED_COLOR
+            self.carried = (self.board, tcp_inv * SE3(self.board.T))
+            self.carried_handle = (self.handle, tcp_inv * SE3(self.handle.T))
+        elif st.kind == "grasp" and self.n_grasped < len(self.blocks):
             block = self.blocks[self.n_grasped]
             self.n_grasped += 1
             block.color = self.CARRIED_COLOR
@@ -623,6 +739,10 @@ class BuildScene:
             block.T = (SE3.Trans(0, 0, -PLACE_DROP) * SE3(block.T)).A
             block.color = self.PLACED_COLOR
             self.carried = None
+            if self.carried_handle is not None:
+                handle, _ = self.carried_handle
+                handle.T = (SE3.Trans(0, 0, -PLACE_DROP) * SE3(handle.T)).A
+                self.carried_handle = None
 
 
 def run_steps(steps, visualizer=None, real_robot=None, scene=None):
@@ -640,15 +760,16 @@ def run_steps(steps, visualizer=None, real_robot=None, scene=None):
         elif st.kind == "open":
             real_robot.gripper.move(st.width, GRIPPER_SPEED)
         else:
+            inner, outer = st.tolerance or (GRASP_TOLERANCE, GRASP_TOLERANCE)
             ok = real_robot.gripper.grasp(
-                width=GRIP_WIDTH,
+                width=st.width,
                 speed=GRIPPER_SPEED,
-                force=GRASP_FORCE,
-                epsilon_inner=GRASP_TOLERANCE,
-                epsilon_outer=GRASP_TOLERANCE,
+                force=st.force if st.force is not None else GRASP_FORCE,
+                epsilon_inner=inner,
+                epsilon_outer=outer,
             )
             if not ok:
-                raise RuntimeError(f"{st.label}: the gripper did not grasp the block; stopping the build")
+                raise RuntimeError(f"{st.label}: the gripper did not grasp; stopping the build")
 
 
 def skip_preview(steps, visualizer, scene):
@@ -693,7 +814,7 @@ def main() -> None:
     end_a = read_point("Bridge end point A", DEFAULT_END_A)
     end_b = read_point("Bridge end point B", DEFAULT_END_B)
 
-    placements, report, warnings, top = plan_layout(end_a, end_b)
+    placements, report, warnings, top, board = plan_layout(end_a, end_b)
     print("\n== Layout ==")
     for line in report:
         print(" ", line)
@@ -701,6 +822,15 @@ def main() -> None:
         print(f"  {p.name:<10} centre {p.center}  yaw {math.degrees(p.yaw):6.1f}°")
     for w in warnings:
         print("  [warning]", w)
+
+    built = []  # blocks already on the bridge before this run
+    if DECK_ONLY:
+        if not BUILD_DECK:
+            print("  [problem] DECK_ONLY = True but BUILD_DECK = False: there is nothing to place")
+            return
+        built = [p for p in placements if p.name.startswith("pier")]
+        placements = [p for p in placements if not p.name.startswith("pier")]
+        print(f"  DECK_ONLY: the {len(built)} pier blocks are taken as built; placing only the deck")
 
     panda = rtb.models.Panda()
     real_robot = None
@@ -713,7 +843,7 @@ def main() -> None:
         q_start = panda.qr
 
     print("\n== Motion plan ==")
-    steps = plan_build(panda, placements, top, q_start)
+    steps = plan_build(panda, placements, top, q_start, board)
     total = sum(st.duration for st in steps)
     n_blocks = min(len(placements), len(supply_picks()))
     print(f"  {n_blocks} blocks, {len(steps)} steps, about {total:.0f} s (limit {TIME_LIMIT:.0f} s)")
@@ -729,7 +859,7 @@ def main() -> None:
 
     visualizer = RtbVisualizer(panda, q_start, real_robot=real_robot)
     try:
-        scene = BuildScene(panda, visualizer, end_a, end_b, placements)
+        scene = BuildScene(panda, visualizer, end_a, end_b, placements, board, built)
         answer = input("Press Enter to preview the whole build in Swift (Ctrl+C during it skips the rest), "
                        "or type s to skip it: ").strip().lower()
         if answer == "s":
