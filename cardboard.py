@@ -1,4 +1,4 @@
-"""Lay a cardboard deck on the finished piers.
+"""Lay a cardboard deck across the banks and the finished piers.
 
 The cardboard stands upright on its long edge at a fixed spot on the table.
 The Panda
@@ -8,10 +8,14 @@ The Panda
    a block;
 3. turns the hand 90° about the gripped edge, so the board swings from upright
    to flat (the hand then points sideways, fingers one above the other);
-4. lowers it flat onto the pier tops, lets go and slides the fingers out sideways.
+4. lowers it flat onto the banks and the pier tops, lets go and slides the
+   fingers out sideways.
 
-The piers come from proj.py (same end points, block size and layout) and are
-drawn already built: this script only moves the cardboard.
+The banks and the piers come from proj.py (same banks, block size and layout)
+and are drawn already built: this script only moves the cardboard. The banks
+are obstacles: an obstacle check like proj.py's keeps the arm, the hand, the
+fingers and the board clear of them, except that the board comes down onto
+them when it is laid.
 
 With the hand pointing sideways its housing reaches about 10.4 cm below the
 fingertip centre, so the deck must be high enough for the hand to clear the
@@ -39,13 +43,21 @@ from proj import (
     CART_ACC,
     CART_JERK,
     CART_VEL,
+    CONTACT_TOLERANCE,
+    OBSTACLE_CLEARANCE,
     PLACE_DROP,
     TABLE_Z,
     TRANSFER_MARGIN,
+    Box,
+    ClearanceLog,
+    RobotModel,
     Step,
+    block_box,
     check_steps,
     joint_trajectory,
     run_steps,
+    sample_indices,
+    signed_distances,
     solve_ik,
     tcp_pose,
     vertical_trajectory,
@@ -63,9 +75,11 @@ CARD_L, CARD_W, CARD_T = 0.53, 0.09, 0.004
 # Where the cardboard stands upright, on its long edge: (x, y) of the middle of
 # its bottom edge and the direction (yaw) of its long edge. Parallel to the
 # bridge (yaw 90° for a bridge along y) turns the board flat with a plain 90°
-# turn of the hand. MEASURE / TO DECIDE: reachable, clear of the bridge and the
-# supply stacks.
-CARD_STAND = (0.45, 0.22, math.pi / 2)
+# turn of the hand. MEASURE / TO DECIDE: reachable, clear of the bridge, the
+# banks and the supply stacks. At y = 0.29 the board (26.5 cm each way along y)
+# ends 3.5 cm beyond bank A's outer face (y ≈ -0.01); at y = 0.22 it went 3.5 cm
+# into bank A.
+CARD_STAND = (0.45, 0.29, math.pi / 2)
 CARD_STAND_Z = TABLE_Z  # height of the board's bottom edge (the stand's slot)
 
 # How far in from the edge the fingers grip the board (fingertip centre to edge).
@@ -76,9 +90,11 @@ CARD_GRASP_FORCE = 10.0             # lower than for blocks, not to crush the bo
 APPROACH_HEIGHT = 0.05              # how far above the top edge the fingers start their descent
 RETREAT_DISTANCE = CARD_GRASP_DEPTH + 0.03  # sideways slide out after letting go
 
-# Bridge end points: the same as proj.py, so the piers match.
-END_A = proj.DEFAULT_END_A
-END_B = proj.DEFAULT_END_B
+# The banks: the same as proj.py, so the piers match.
+BANK_A = proj.DEFAULT_BANK_A
+BANK_B = proj.DEFAULT_BANK_B
+# How far the board must reach onto each bank.
+MIN_CARD_BEARING = 0.02
 
 # Width of a Franka finger along the board edge, and the clearance wanted on
 # each side of it, for checking where the lower finger can go.
@@ -104,45 +120,73 @@ LOW_PARTS = [
 @dataclass
 class Bridge:
     placements: list          # pier blocks, already built
-    pier_centers: list        # xy of each pier, from end A to end B
+    pier_centers: list        # xy of each pier, from bank A to bank B
     pier_half: float          # half the pier footprint
-    top: float                # height of the pier tops
+    pier_top: float           # height of the pier tops
+    top: float                # height the board lies at: the highest support (pier or bank)
     u: np.ndarray             # unit vector along the bridge (A -> B), horizontal
     middle: np.ndarray        # xy of the bridge middle
+    banks: list               # the two banks (proj.Box), obstacles
+    span: float               # distance between the banks' inner faces
 
 
 def bridge_geometry() -> Bridge:
-    placements, _report, _warnings, top = proj.plan_layout(END_A, END_B)
+    placements, _report, _warnings, top = proj.plan_layout(BANK_A, BANK_B)
     piers: dict[str, list] = {}
     for p in placements:
         if p.name.startswith("pier"):
             piers.setdefault(p.name.split("-")[0], []).append(p.center[:2])
     names = sorted(piers, key=lambda k: int(k[4:]))
     centers = [np.mean(piers[k], axis=0) for k in names]
-    axis = END_B[:2] - END_A[:2]
-    u = np.append(axis / np.linalg.norm(axis), 0.0)
+    axis = BANK_B[:2] - BANK_A[:2]
+    span = float(np.linalg.norm(axis))
+    u = np.append(axis / span, 0.0)
     # Half the pier length along the bridge: the cross blocks' outer faces, or
     # half a block length for the blocks lying along it.
     pier_half = max(
-        BLOCK_L / 2,
-        max(float(np.max(np.abs((np.array(piers[k]) - c) @ u[:2]))) for k, c in zip(names, centers)) + BLOCK_W / 2,
+        [BLOCK_L / 2]
+        + [float(np.max(np.abs((np.array(piers[k]) - c) @ u[:2]))) + BLOCK_W / 2 for k, c in zip(names, centers)]
     )
+    pier_blocks = [p for p in placements if p.name.startswith("pier")]
+    pier_top = max((p.center[2] for p in pier_blocks), default=TABLE_Z - BLOCK_H / 2) + BLOCK_H / 2
     return Bridge(
-        [p for p in placements if p.name.startswith("pier")],
+        pier_blocks,
         centers,
         pier_half,
+        pier_top,
         top,
         u,
-        (END_A[:2] + END_B[:2]) / 2,
+        (BANK_A[:2] + BANK_B[:2]) / 2,
+        proj.bank_boxes(BANK_A, BANK_B),
+        span,
     )
+
+
+def deck_center(bridge: Bridge) -> np.ndarray:
+    """Centre of the laid board: over the bridge middle, on the highest supports."""
+
+    return np.array([*bridge.middle, bridge.top + CARD_T / 2])
+
+
+def support_gaps(bridge: Bridge):
+    """The gaps between neighbouring supports (bank A's inner face, the piers,
+    bank B's inner face), as (start, end) along u from the bridge middle."""
+
+    edges = [(-math.inf, -bridge.span / 2)]
+    for c in bridge.pier_centers:
+        s = float(np.dot(c - bridge.middle, bridge.u[:2]))
+        edges.append((s - bridge.pier_half, s + bridge.pier_half))
+    edges.append((bridge.span / 2, math.inf))
+    edges.sort()
+    return [(a[1], b[0]) for a, b in zip(edges, edges[1:])]
 
 
 def grip_offset(bridge: Bridge, warnings: list) -> float:
     """Where along the bridge (from its middle, along u) the fingers grip the board.
 
     The lower finger is under the board while it is lowered, so it must not
-    land on a pier top: either the board overhangs the piers enough on the
-    gripped side, or the finger goes into the gap between two piers. Pick the
+    land on a pier or a bank: either the board overhangs the piers enough on the
+    gripped side, or the finger goes into a gap between two supports. Pick the
     gap nearest the middle.
     """
 
@@ -150,21 +194,13 @@ def grip_offset(bridge: Bridge, warnings: list) -> float:
     if overhang >= CARD_GRASP_DEPTH + FINGER_SIDE_CLEARANCE:
         return 0.0
     needed = FINGER_WIDTH + 2 * FINGER_SIDE_CLEARANCE
-    best = None
-    for a, b in zip(bridge.pier_centers, bridge.pier_centers[1:]):
-        gap = float(np.linalg.norm(b - a)) - 2 * bridge.pier_half
-        offset = float(np.dot((a + b) / 2 - bridge.middle, bridge.u[:2]))
-        if best is None or abs(offset) < abs(best[0]):
-            best = (offset, gap)
-    if best is None:
-        warnings.append("Only one pier: the lower finger would land on it; widen the board")
-        return 0.0
-    if best[1] < needed:
+    a, b = min(support_gaps(bridge), key=lambda gap: abs(gap[0] + gap[1]))
+    if b - a < needed:
         warnings.append(
-            f"The gap between the middle piers is {best[1] * 100:.1f} cm; the lower finger "
+            f"The gap nearest the middle of the bridge is {(b - a) * 100:.1f} cm; the lower finger "
             f"needs {needed * 100:.1f} cm"
         )
-    return best[0]
+    return (a + b) / 2
 
 
 # ---------------------------------------------------------------------------
@@ -260,17 +296,26 @@ def plan_cardboard(panda, q_start):
     e = np.array([math.cos(syaw), math.sin(syaw), 0.0])   # long edge on the stand
     stand_mid = np.array([sx, sy, CARD_STAND_Z])
 
-    # Deck target: centred on the bridge, lying on the pier tops.
-    deck_center = np.array([*bridge.middle, bridge.top + CARD_T / 2])
-    span_out = float(np.dot(bridge.pier_centers[-1] - bridge.pier_centers[0], bridge.u[:2])) + 2 * bridge.pier_half
+    # Deck target: centred on the bridge, lying on the highest supports and
+    # reaching onto both banks.
+    deck = deck_center(bridge)
+    bank_top = max((b.center[2] + b.half[2] for b in bridge.banks), default=TABLE_Z)
+    bearing = (CARD_L - bridge.span) / 2  # how far the board reaches onto each bank
     report.append(
-        f"Board {CARD_L * 100:.1f} x {CARD_W * 100:.1f} x {CARD_T * 100:.2f} cm; "
-        f"piers {len(bridge.pier_centers)}, tops at {bridge.top * 100:.1f} cm, "
-        f"{span_out * 100:.1f} cm from outer face to outer face"
+        f"Board {CARD_L * 100:.1f} x {CARD_W * 100:.1f} x {CARD_T * 100:.2f} cm; banks {bridge.span * 100:.1f} cm "
+        f"apart, tops at {bank_top * 100:.1f} cm; {len(bridge.pier_centers)} pier(s), tops at {bridge.pier_top * 100:.1f} cm"
     )
-    if CARD_L < span_out - 2 * bridge.pier_half + 0.02:
-        warnings.append("The board is too short to rest on both end piers")
-    if CARD_W < 2 * bridge.pier_half - 0.01:
+    above = bridge.top - bank_top
+    report.append(
+        f"The board reaches {bearing * 100:.1f} cm onto each bank and lies at {bridge.top * 100:.1f} cm"
+        + (f", {above * 100:.1f} cm above the bank tops" if above > 1e-4 else "")
+    )
+    if bearing < MIN_CARD_BEARING:
+        warnings.append(
+            f"The board reaches only {bearing * 100:.1f} cm onto each bank (MIN_CARD_BEARING is "
+            f"{MIN_CARD_BEARING * 100:.0f} cm): use a longer board or move the banks closer"
+        )
+    if bridge.pier_centers and CARD_W < 2 * bridge.pier_half - 0.01:
         report.append("The board is narrower than the piers")
 
     # The hand approaches the gripped long edge from the robot's side.
@@ -296,42 +341,44 @@ def plan_cardboard(panda, q_start):
         s = g * float(np.dot(R_place[:, 0], bridge.u))
         board_in_hand = SE3.Trans(-s, 0.0, CARD_W / 2 - CARD_GRASP_DEPTH)
         pick_tcp = stand_mid + R_pick[:, 0] * s + np.array([0, 0, CARD_W - CARD_GRASP_DEPTH])
-        place_tcp = deck_center - R_place @ board_in_hand.t
+        place_tcp = deck - R_place @ board_in_hand.t
 
         steps = [Step("open gripper for the board", "open", width=CARD_OPEN_WIDTH)]
         q = np.asarray(q_start, dtype=float)
 
-        def joint_move(label, R, xyz, follow=True):
+        # phase is for the obstacle check: "transfer" (high up), "pick" (at the
+        # stand) or "place" (at the bridge), as in proj.plan_build.
+        def joint_move(label, R, xyz, follow=True, phase="transfer"):
             nonlocal q
             pose = SE3.Rt(R, np.asarray(xyz, dtype=float))
             target = ik_follow(panda, q, pose) if follow else solve_ik(panda, pose, q)
             traj, dt = joint_trajectory(q, target)
-            steps.append(Step(label, "move", traj, dt))
+            steps.append(Step(label, "move", traj, dt, phase=phase))
             q = traj[-1]
 
-        def line_move(label, xyz):
+        def line_move(label, xyz, phase):
             nonlocal q
             traj, dt = linear_trajectory(panda, gen, q, xyz)
-            steps.append(Step(label, "move", traj, dt))
+            steps.append(Step(label, "move", traj, dt, phase=phase))
             q = traj[-1]
 
         joint_move("board: move above its top edge", R_pick,
                    pick_tcp + [0, 0, CARD_GRASP_DEPTH + APPROACH_HEIGHT], follow=False)
-        line_move("board: descend onto the top edge", pick_tcp)
-        steps.append(Step("board: grip the edge", "grasp", width=CARD_T, force=CARD_GRASP_FORCE))
-        line_move("board: lift it upright", [pick_tcp[0], pick_tcp[1], carry_z])
+        line_move("board: descend onto the top edge", pick_tcp, "pick")
+        steps.append(Step("board: grip the edge", "grasp", width=CARD_T, force=CARD_GRASP_FORCE, phase="grasp"))
+        line_move("board: lift it upright", [pick_tcp[0], pick_tcp[1], carry_z], "pick")
         # Carry it upright, hand pointing down as for a block, then turn it flat
         # in place over the bridge: the hand turns about the gripped edge, so
         # the board swings up over the bridge.
         joint_move("board: carry it upright over the bridge", R_pick,
                    [place_tcp[0], place_tcp[1], carry_z], follow=False)
         joint_move("board: turn it flat", R_place, [place_tcp[0], place_tcp[1], carry_z])
-        line_move("board: lower it onto the piers", place_tcp + [0, 0, PLACE_DROP])
-        steps.append(Step("board: let go", "open", width=CARD_RELEASE_WIDTH))
-        line_move("board: slide the fingers out", place_tcp + [0, 0, PLACE_DROP] - n * RETREAT_DISTANCE)
-        line_move("board: rise clear", [*(place_tcp - n * RETREAT_DISTANCE)[:2], carry_z])
+        line_move("board: lower it onto the banks and piers", place_tcp + [0, 0, PLACE_DROP], "place")
+        steps.append(Step("board: let go", "open", width=CARD_RELEASE_WIDTH, phase="release"))
+        line_move("board: slide the fingers out", place_tcp + [0, 0, PLACE_DROP] - n * RETREAT_DISTANCE, "place")
+        line_move("board: rise clear", [*(place_tcp - n * RETREAT_DISTANCE)[:2], carry_z], "place")
         traj, dt = joint_trajectory(q, np.asarray(q_start, dtype=float))
-        steps.append(Step("board: return to the start pose", "move", traj, dt))
+        steps.append(Step("board: return to the start pose", "move", traj, dt, phase="transfer"))
         return steps, board_in_hand
 
     # The board can be held upright from either face and laid flat with the
@@ -384,12 +431,86 @@ def plan_cardboard(panda, q_start):
 
 
 # ---------------------------------------------------------------------------
+# Obstacle check
+# ---------------------------------------------------------------------------
+
+def board_points(board_in_hand: SE3) -> np.ndarray:
+    """Points on the held board about 1 cm apart, in the TCP frame."""
+
+    g = np.meshgrid(
+        np.linspace(-CARD_L / 2, CARD_L / 2, max(2, math.ceil(CARD_L / 0.01) + 1)),
+        np.linspace(-CARD_T / 2, CARD_T / 2, 2),
+        np.linspace(-CARD_W / 2, CARD_W / 2, max(2, math.ceil(CARD_W / 0.01) + 1)),
+    )
+    local = np.stack([a.ravel() for a in g], axis=1)  # length along x, thickness along y, width along z
+    return local @ board_in_hand.R.T + board_in_hand.t
+
+
+def check_card_obstacles(panda, steps, bridge, board_on_stand, board_in_hand, every=3):
+    """Check every move for collisions with the banks, the piers, the supply
+    blocks left over, the board itself (on its stand, then laid) and the table.
+
+    The rules are proj.check_obstacles': during transfers everything keeps
+    OBSTACLE_CLEARANCE from the banks and the blocks; while picking and placing
+    the banks still need OBSTACLE_CLEARANCE and nothing may touch a block. Only
+    the board being laid may come down onto the banks. Returns (problems,
+    report lines).
+    """
+
+    model = RobotModel(panda, held=board_points(board_in_hand), held_name="board")
+    banks = bridge.banks
+    nb = len(banks)
+    piers = [block_box("a pier block", p.center, p.yaw) for p in bridge.placements]
+    supply, base = proj.supply_boxes()
+    # The bridge used the first supply blocks; the rest and the base blocks are still there.
+    statics = piers + supply[len(bridge.placements):] + base
+    on_stand = Box("the board on its stand", np.asarray(board_on_stand.t, dtype=float), CARD_STAND[2],
+                   np.array([CARD_L, CARD_T, CARD_W]) / 2)
+    laid = Box("the laid board", deck_center(bridge), math.atan2(bridge.u[1], bridge.u[0]),
+               np.array([CARD_L, CARD_W, CARD_T]) / 2)
+    table = proj.table_box()
+    width, holding, board = CARD_OPEN_WIDTH, False, on_stand
+    log = ClearanceLog(banks)
+
+    for st in steps:
+        if st.kind == "grasp":
+            width, holding, board = st.width, True, None
+            continue
+        if st.kind == "open":
+            if st.phase == "release" and holding:
+                board = laid
+            width, holding = st.width, False
+            continue
+
+        blocks = statics + ([board] if board is not None else [])
+        obstacles = banks + blocks + [table]
+        near = CONTACT_TOLERANCE
+        row = np.array([OBSTACLE_CLEARANCE] * nb
+                       + [OBSTACLE_CLEARANCE if st.phase == "transfer" else near] * len(blocks) + [near])
+        need = np.tile(row, (len(model.parts), 1))
+        closest_parts = None
+        if st.phase == "place":
+            need[3, :nb] = near  # the board is laid on the banks
+            closest_parts = {0, 1, 2}
+        for i in sample_indices(len(st.q_traj), every):
+            pts, radii, parts, on_tbl = model.points(st.q_traj[i], width, holding)
+            d = signed_distances(pts, obstacles) - radii[:, None]
+            d[~on_tbl, -1] = np.inf
+            if st.phase == "pick":
+                # The board has just come off its stand on the table.
+                d[parts == 3, -1] = np.inf
+            log.record(st.label, d, parts, model.parts, obstacles, need, closest_parts)
+    return log.problems(), log.report()
+
+
+# ---------------------------------------------------------------------------
 # Swift preview
 # ---------------------------------------------------------------------------
 
 class CardScene:
-    """Draws the built piers and the board, and carries the board with the hand."""
+    """Draws the banks, the built piers and the board, and carries the board with the hand."""
 
+    BANK_COLOR = (0.55, 0.45, 0.35)
     PIER_COLOR = (0.2, 0.6, 0.9)
     BOARD_COLOR = (0.8, 0.65, 0.4)
     MARKER_COLOR = (0.9, 0.2, 0.2)
@@ -402,6 +523,10 @@ class CardScene:
         try:
             import spatialgeometry as sg
 
+            # The same boxes the obstacle check keeps the robot away from.
+            for box in bridge.banks:
+                visualizer.env.add(sg.Cuboid(scale=list(2 * box.half), pose=SE3.Trans(box.center) * SE3.Rz(box.yaw),
+                                             color=self.BANK_COLOR))
             for p in bridge.placements:
                 pose = SE3.Trans(p.center) * SE3.Rz(p.yaw)
                 visualizer.env.add(sg.Cuboid(scale=[BLOCK_L, BLOCK_W, BLOCK_H], pose=pose, color=self.PIER_COLOR))
@@ -467,6 +592,14 @@ def main() -> None:
     problems = check_steps(steps)
     for problem in problems:
         print("  [problem]", problem)
+    print("== Obstacle check ==")
+    collisions, clearance = check_card_obstacles(panda, steps, bridge, board_on_stand, board_in_hand)
+    for line in clearance:
+        print(" ", line)
+    for problem in collisions:
+        print("  [collision]", problem)
+    if not collisions:
+        print("  No collisions found")
     if DRY_RUN:
         return
 
@@ -479,6 +612,10 @@ def main() -> None:
         preview(steps, visualizer, scene)
         if real_robot is None:
             input("Preview done. Press Enter to close Swift.")
+            return
+        if collisions:
+            print("The obstacle check found collisions (see [collision] above); "
+                  "the real robot will not run this plan. Fix them first.")
             return
         if problems or warnings:
             print("There are warnings or problems above; check them before running on the real robot.")
