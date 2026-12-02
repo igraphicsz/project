@@ -53,14 +53,14 @@ BLOCK_L, BLOCK_W, BLOCK_H = 0.075, 0.025, 0.015
 #           Needs BLOCK_L + 2 cm <= 8 cm, what the Franka Hand opens to.
 # With 7.5 cm blocks only "width" fits in the hand (7.5 + 2 > 8). The layer gap is
 # then L − 2W = 2.5 cm, so both layers cover the same 7.5 cm square.
-GRIP_ACROSS = "length"
+GRIP_ACROSS = "width"
 
 # The bridge's two end points, Panda base frame [x, y, z]. A pier is built
 # centred on each, and z is the height its top should reach (the table counts as
 # z = TABLE_Z). Each pier gets round((z - TABLE_Z) / BLOCK_H) layers of 2 blocks:
 # z = 0.03 with 1.5 cm blocks gives 2 layers, 4 blocks per pier.
-DEFAULT_END_A = np.array([0.575, 0.125, 0.03])
-DEFAULT_END_B = np.array([0.575, 0.325, 0.03])
+DEFAULT_END_A = np.array([0.575, 0.125, 0.05])
+DEFAULT_END_B = np.array([0.575, 0.325, 0.05])
 
 # False: build only the piers, no deck blocks on top.
 BUILD_DECK = True
@@ -72,19 +72,18 @@ TABLE_Z = 0.0
 # same yaw. (x, y, yaw of the long side, number of blocks in the stack).
 # Blocks are taken layer by layer: the top block of each stack in turn, then the
 # next layer down. TO DECIDE: must be reachable and out of the way of the bridge.
+# A 3 x 2 grid: stacks 0.105 m apart along +x, the second row 0.124 m along +y.
+SUPPLY_X0, SUPPLY_Y0 = -0.03555, 0.5326   # the first stack
 SUPPLY_STACKS = [
-    (-0.02075, 0.5326, math.pi / 2, 6),
-    (0.00425, 0.5326, math.pi / 2, 6),
-    (0.02925, 0.5326, math.pi / 2, 6),
-    (0.05425, 0.5326, math.pi / 2, 6),
-    (0.07925, 0.5326, math.pi / 2, 6),
-    # (0.10425, 0.5326, math.pi / 2, 6),
+    (SUPPLY_X0 + col * 0.105, SUPPLY_Y0 + row * 0.124, math.pi / 2, 6)
+    for row in range(2)
+    for col in range(3)
 ]
 
 # Blocks lying under each supply stack that are never picked: they only raise
 # the stack. With 1, a stack with count 6 is 7 blocks on the table and the
 # gripper takes the top 6, so the fingers never come near the table.
-SUPPLY_BASE_BLOCKS = 1
+SUPPLY_BASE_BLOCKS = 0
 
 # How far below a block's top face the TCP (fingertip centre) goes to grasp it.
 # Half a block grips it at mid-height. The finger pads reach below the TCP, so
