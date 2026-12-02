@@ -408,6 +408,7 @@ class Step:
     q_traj: list | None = None
     dt: float = 0.0
     width: float = 0.0
+    force: float = GRASP_FORCE  # grasp only
 
     @property
     def duration(self) -> float:
@@ -621,9 +622,9 @@ def run_steps(steps, visualizer=None, real_robot=None, scene=None):
             real_robot.gripper.move(st.width, GRIPPER_SPEED)
         else:
             ok = real_robot.gripper.grasp(
-                width=GRIP_WIDTH,
+                width=st.width,
                 speed=GRIPPER_SPEED,
-                force=GRASP_FORCE,
+                force=st.force,
                 epsilon_inner=GRASP_TOLERANCE,
                 epsilon_outer=GRASP_TOLERANCE,
             )
